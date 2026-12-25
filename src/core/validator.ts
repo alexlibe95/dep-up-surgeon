@@ -107,7 +107,8 @@ async function runValidatorProcess(
 ): Promise<ValidationResult> {
   const command = `${manager} ${args.join(' ')}`;
   onResolved?.({ command, source });
-  const r = await execa(manager, args, { cwd, reject: false, all: true, env });
+  // stdin ignored: an open pipe nobody writes to hangs any script that reads or prompts on it.
+  const r = await execa(manager, args, { cwd, reject: false, all: true, stdin: 'ignore', env });
   const output = [r.stdout, r.stderr].filter(Boolean).join('\n');
   return {
     ok: r.exitCode === 0,
@@ -159,6 +160,7 @@ export async function validateProject(
       cwd,
       reject: false,
       all: true,
+      stdin: 'ignore',
       shell: true,
     });
     const output = [r.stdout, r.stderr].filter(Boolean).join('\n');

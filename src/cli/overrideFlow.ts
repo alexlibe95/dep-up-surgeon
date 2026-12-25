@@ -34,6 +34,7 @@ import semver from 'semver';
 import type { SecurityAdvisory } from '../core/audit.js';
 import { ROOT_LOCKFILE_NAMES, type PackageManager } from '../core/workspaces.js';
 import { runInstall, type InstallResult } from '../utils/npm.js';
+import { trackInFlight, type FileSnapshot } from '../utils/inFlight.js';
 import { log } from '../utils/logger.js';
 import {
   applyOverrideToFile,
@@ -148,6 +149,8 @@ export interface OverrideFlowOptions {
   installer?: typeof runInstall;
   /** Test hook for the npm lockfile-only refresh (default: `npm update <name>` in `cwd`). */
   lockfileUpdater?: (cwd: string, name: string) => Promise<InstallResult>;
+  /** Array to collect the attempts in, so a caller stopped midway knows which pins were kept. */
+  attempts?: OverrideAttemptRecord[];
 }
 
 export interface OverrideFlowResult {
@@ -161,7 +164,7 @@ export interface OverrideFlowResult {
  * left in the original state).
  */
 export async function runOverrideFlow(opts: OverrideFlowOptions): Promise<OverrideFlowResult> {
-  const attempts: OverrideAttemptRecord[] = [];
+  const attempts = opts.attempts ?? [];
   const field = overrideFieldFor(opts.manager);
   const pkgJson = path.join(opts.cwd, 'package.json');
 
@@ -205,7 +208,8 @@ export async function runOverrideFlow(opts: OverrideFlowOptions): Promise<Overri
       continue;
     }
 
-    if (await tryLockfileUpdate(rec, adv, opts, pkgJson)) {
+    const files = await snapshotFiles(touchableFiles(opts, pkgJson));
+    if (await trackInFlight(files, () => tryLockfileUpdate(rec, adv, opts, pkgJson))) {
       attempts.push(rec);
       continue;
     }
@@ -281,12 +285,21 @@ async function processPin(
 
   // Snapshot before writing so a rollback restores exactly what the user had (their own pin,
   // their formatting, the versions their lockfile resolved) instead of deleting the entry.
-  const touched =
-    opts.manager === 'pnpm'
-      ? [pkgJson, path.join(path.dirname(pkgJson), 'pnpm-workspace.yaml')]
-      : [pkgJson];
-  const snapshot = await snapshotFiles([...touched, ...rootLockfiles(opts.cwd)]);
+  const snapshot = await snapshotFiles(touchableFiles(opts, pkgJson));
+  // Registered while it runs: a cancelled run must not keep a pin nothing validated.
+  await trackInFlight(snapshot, () => writeAndCheckPin(rec, entry, opts, pkgJson, logTag, label, snapshot, vulnerableRange));
+}
 
+async function writeAndCheckPin(
+  rec: OverrideAttemptRecord,
+  entry: OverrideEntry,
+  opts: OverrideFlowOptions,
+  pkgJson: string,
+  logTag: string,
+  label: string,
+  snapshot: FileSnapshot[],
+  vulnerableRange: string | undefined,
+): Promise<void> {
   const applied = await applyOverrideToFile({
     packageJsonPath: pkgJson,
     manager: opts.manager,
@@ -421,7 +434,7 @@ async function tryLockfileUpdate(
 
 async function runNpmUpdate(cwd: string, name: string): Promise<InstallResult> {
   const args = ['update', name];
-  const r = await execa('npm', args, { cwd, reject: false, all: true });
+  const r = await execa('npm', args, { cwd, reject: false, all: true, stdin: 'ignore' });
   return {
     ok: r.exitCode === 0,
     output: [r.stdout, r.stderr].filter(Boolean).join('\n'),
@@ -442,34 +455,29 @@ async function lockedVersions(cwd: string, name: string): Promise<string[] | und
   return undefined;
 }
 
+/** Every file a pin (or `npm update`) and its install can change. */
+function touchableFiles(opts: OverrideFlowOptions, pkgJson: string): string[] {
+  const workspaceYaml =
+    opts.manager === 'pnpm' ? [path.join(path.dirname(pkgJson), 'pnpm-workspace.yaml')] : [];
+  return [pkgJson, ...workspaceYaml, ...rootLockfiles(opts.cwd)];
+}
+
 /** Root lockfiles of every manager: an install can create or rewrite any of them. */
 function rootLockfiles(cwd: string): string[] {
   return ROOT_LOCKFILE_NAMES.map((file) => path.join(cwd, file));
 }
 
-interface FileSnapshot {
-  file: string;
-  /** Original bytes; absent when the file didn't exist (a rollback deletes what was created). */
-  bytes?: Buffer;
-}
-
 async function snapshotChanged(snapshot: FileSnapshot[]): Promise<boolean> {
-  for (const { file, bytes } of snapshot) {
+  for (const { file, content } of snapshot) {
     const current = await fs.readFile(file).catch(() => undefined);
-    if (bytes ? !current?.equals(bytes) : current !== undefined) return true;
+    if (content ? !current?.equals(content) : current !== undefined) return true;
   }
   return false;
 }
 
 async function snapshotFiles(files: string[]): Promise<FileSnapshot[]> {
   return Promise.all(
-    files.map(async (file): Promise<FileSnapshot> => {
-      try {
-        return { file, bytes: await fs.readFile(file) };
-      } catch {
-        return { file };
-      }
-    }),
+    files.map(async (file) => ({ file, content: await fs.readFile(file).catch(() => null) })),
   );
 }
 
@@ -487,13 +495,13 @@ async function rollback(
   opts: OverrideFlowOptions,
   label: string,
 ): Promise<{ rolledBack: boolean; reinstallOk: boolean }> {
-  for (const { file, bytes } of snapshot) {
+  for (const { file, content } of snapshot) {
     try {
       const current = await fs.readFile(file).catch(() => undefined);
-      if (!bytes) {
+      if (!content) {
         if (current !== undefined) await fs.remove(file);
-      } else if (!current?.equals(bytes)) {
-        await fs.writeFile(file, bytes);
+      } else if (!current?.equals(content)) {
+        await fs.writeFile(file, content);
       }
     } catch (e) {
       if (!opts.json) {

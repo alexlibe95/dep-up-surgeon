@@ -544,7 +544,7 @@ async function peerDepsCheck(
     };
   }
   try {
-    const r = await execa(command.bin, command.args, { cwd, reject: false, all: true });
+    const r = await execa(command.bin, command.args, { cwd, reject: false, all: true, stdin: 'ignore' });
     const combined = [r.stdout, r.stderr].filter(Boolean).join('\n');
     const warnings = extractPeerWarnings(combined);
     if (warnings.length === 0) {

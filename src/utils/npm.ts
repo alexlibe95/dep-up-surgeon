@@ -256,6 +256,8 @@ export async function runInstall(
     cwd,
     reject: false,
     all: true,
+    // Nothing can answer a prompt here: an open stdin pipe would make one wait forever.
+    stdin: 'ignore',
     // Yarn Berry enables immutable installs when `CI` is set (same failure as pnpm above). An env
     // var rather than `--no-immutable` because Yarn classic rejects unknown flags.
     ...(manager === 'yarn' ? { env: { YARN_ENABLE_IMMUTABLE_INSTALLS: 'false' } } : {}),

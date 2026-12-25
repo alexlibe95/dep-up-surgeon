@@ -77,6 +77,7 @@ const runCommand: SyncRunner = async (command, cwd) => {
     cwd,
     reject: false,
     all: true,
+    stdin: 'ignore',
     ...(command.env ? { env: command.env } : {}),
   });
   return {

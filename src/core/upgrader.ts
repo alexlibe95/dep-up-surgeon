@@ -82,6 +82,12 @@ import {
   type ResolverInput,
 } from './peerResolver.js';
 import { tryResolveAdHocPeerConflict } from './peerResolverAdHoc.js';
+import {
+  restoreSnapshotSync,
+  rollbackInFlightAttemptsSync,
+  trackInFlight,
+  type FileSnapshot,
+} from '../utils/inFlight.js';
 import { writeJsonLike } from '../utils/jsonFile.js';
 import { formatUpgradeRange } from '../utils/rangeStyle.js';
 import {
@@ -351,6 +357,18 @@ export async function removeCreatedBackups(): Promise<void> {
   createdBackups.clear();
 }
 
+/** {@link removeCreatedBackups} for signal handlers, which can't await. */
+export function removeCreatedBackupsSync(): void {
+  for (const file of createdBackups) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // best-effort: a leftover backup is never restored
+    }
+  }
+  createdBackups.clear();
+}
+
 /** Every lockfile a supported package manager may write at the install root. */
 const LOCKFILE_NAMES = [
   'package-lock.json',
@@ -360,15 +378,6 @@ const LOCKFILE_NAMES = [
   'bun.lock',
   'bun.lockb',
 ];
-
-interface FileSnapshot {
-  file: string;
-  /** `null` when the file didn't exist; restoring then deletes whatever the attempt created. */
-  content: Buffer | null;
-}
-
-/** Snapshots of attempts currently mutating the tree (several at once with parallel installs). */
-const inFlightSnapshots = new Set<FileSnapshot[]>();
 
 /**
  * Exact bytes of every file an attempt can touch: the target package.json, the lockfile(s) at
@@ -398,16 +407,6 @@ async function snapshotAttemptFiles(
   return snaps;
 }
 
-function restoreSnapshotSync(snaps: FileSnapshot[]): void {
-  for (const { file, content } of snaps) {
-    if (content) {
-      fs.writeFileSync(file, content);
-    } else {
-      fs.rmSync(file, { force: true });
-    }
-  }
-}
-
 /**
  * Run one attempt with its files snapshotted: registered for signal rollback while it runs, and
  * restored if it throws midway so a crash never leaves a half-applied bump behind.
@@ -418,33 +417,14 @@ async function withAttemptSnapshot<T>(
   fn: (snaps: FileSnapshot[]) => Promise<T>,
 ): Promise<T> {
   const snaps = await snapshotAttemptFiles(cwd, opts);
-  inFlightSnapshots.add(snaps);
-  try {
-    return await fn(snaps);
-  } catch (e) {
-    restoreSnapshotSync(snaps);
-    throw e;
-  } finally {
-    inFlightSnapshots.delete(snaps);
-  }
-}
-
-/**
- * Synchronously put back the files of every attempt that is mid-flight (for SIGINT / SIGTERM
- * handlers). Upgrades that already completed are kept. Returns how many attempts were undone.
- */
-export function rollbackInFlightAttemptsSync(): number {
-  let count = 0;
-  for (const snaps of inFlightSnapshots) {
+  return trackInFlight(snaps, async () => {
     try {
+      return await fn(snaps);
+    } catch (e) {
       restoreSnapshotSync(snaps);
-      count++;
-    } catch {
-      // best-effort: keep restoring the others
+      throw e;
     }
-  }
-  inFlightSnapshots.clear();
-  return count;
+  });
 }
 
 function setRange(
@@ -2806,7 +2786,7 @@ async function runLinkedGroupUpgrade(
         // `requestedLatest` should still reflect what the user ASKED for (registry latest),
         // even when the peer resolver nudged us to a slightly older version. That way the
         // summary can render "requested 19.0.0, got 18.3.1 (peer-range intersection)".
-        requestedLatest: b.resolvedFrom ?? b.targetVersion,
+        requestedLatest: b.resolvedFrom ?? b.requestedLatest ?? b.targetVersion,
         linkedGroupId: gid,
       };
       if (b.resolvedFrom) {
@@ -2934,6 +2914,7 @@ export async function runUpgradeEngine(opts: UpgradeEngineOptions): Promise<Fina
   const ignore = materializeIgnoreForTarget(opts.ignore, opts.targetLabel);
   const installCwd = opts.installCwd ?? cwd;
   const report = createEmptyReport();
+  activeRun?.engines.push({ report, label: opts.targetLabel });
 
   const projectInfo =
     opts.projectInfo ?? (await detectProjectInfo(installCwd, opts.packageManager ?? 'auto'));
@@ -3133,7 +3114,7 @@ export async function restoreInitialFromBackup(cwd: string): Promise<void> {
   await restoreCatalogBackup(cwd);
 }
 
-export { backupPackageJson, BACKUP_FILENAME, CATALOG_BACKUP_FILENAME };
+export { backupPackageJson, rollbackInFlightAttemptsSync, BACKUP_FILENAME, CATALOG_BACKUP_FILENAME };
 
 /**
  * Workspace traversal mode for `runUpgradeFlow`.
@@ -3313,6 +3294,7 @@ export async function runUpgradeFlow(opts: UpgradeFlowOptions): Promise<FinalRep
   let aggregate: FinalReport = createEmptyReport();
   aggregate.targets = targets.map((t) => ({ label: t.label, cwd: t.cwd, packageJson: t.packageJson }));
   aggregate.installMode = opts.installMode ?? 'root';
+  activeRun = { aggregate, engines: [], namespaceGroups: targets.length > 1 };
   aggregate.project = {
     manager: projectInfo.manager,
     managerVersion: projectInfo.managerVersion,
@@ -3621,6 +3603,37 @@ export async function runUpgradeFlow(opts: UpgradeFlowOptions): Promise<FinalRep
   reportStop();
   reportTargetError();
   return aggregate;
+}
+
+/** The `runUpgradeFlow` in progress, so a cancelled run can still say what it kept. */
+let activeRun:
+  | {
+      /** Project / target / pre-flight details; its rows are ignored (see `engines`). */
+      aggregate: FinalReport;
+      /** Live per-target reports, filled in as each upgrade settles. */
+      engines: Array<{ report: FinalReport; label: string | undefined }>;
+      namespaceGroups: boolean;
+    }
+  | undefined;
+
+/**
+ * Report of the flow in progress up to now, for a run stopped by a signal: the upgrades it kept
+ * stay in the project, so `undo` needs a record of them. `undefined` when it kept none.
+ */
+export function interruptedRunReport(): FinalReport | undefined {
+  if (!activeRun) {
+    return undefined;
+  }
+  const { aggregate, engines, namespaceGroups } = activeRun;
+  const { parsedConflicts: _conflicts, groupPlan: _groups, ...details } = aggregate;
+  let out: FinalReport = { ...details, upgraded: [], failed: [], ignored: [] };
+  for (const { report, label } of engines) {
+    if (label) {
+      tagWorkspaceLabels(report, label);
+    }
+    out = mergeSubReport(out, report, label ?? 'root', namespaceGroups);
+  }
+  return countKept(out) > 0 ? out : undefined;
 }
 
 function mergeSubReport(

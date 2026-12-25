@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import chalk from 'chalk';
@@ -20,6 +21,7 @@ import {
   lastRunReportPath,
   legacyLastRunWarning,
   persistLastRunReport,
+  writeLastRunReportSync,
 } from './cli/lastRun.js';
 import { resolveSummaryDestination, writeSummary, type SummaryFormat } from './cli/summary.js';
 import { captureWorktree, restoreSideEffects } from './cli/sideEffects.js';
@@ -29,13 +31,16 @@ import { createGitFlow, type GitFlowController } from './cli/gitFlow.js';
 import {
   BACKUP_FILENAME,
   CATALOG_BACKUP_FILENAME,
+  interruptedRunReport,
   removeCreatedBackups,
+  removeCreatedBackupsSync,
   rollbackInFlightAttemptsSync,
   runUpgradeFlow,
   type WorkspaceMode,
 } from './core/upgrader.js';
 import { initRegistryOptions } from './utils/npmConfig.js';
 import type { FinalReport } from './types.js';
+import type { OverrideAttemptRecord } from './cli/overrideFlow.js';
 import { log, setLogToStderr } from './utils/logger.js';
 import {
   filterAdvisoriesBySeverity,
@@ -522,27 +527,47 @@ Run \`dep-up-surgeon <command> --help\` for command-specific options.
   // Registry lookups honor the project's / user's .npmrc (mirrors, scoped registries, auth).
   initRegistryOptions(cwd);
 
-  // Ctrl+C / CI cancellation mid-install: put back the half-applied step so package.json and the
-  // lockfile agree, then exit with the conventional signal status. Completed upgrades stay.
+  // Fatal setup errors: with --json, stdout still carries one JSON object saying what went wrong.
+  const fail = (message: string): void => {
+    log.error(message);
+    if (jsonOutput) {
+      console.log(JSON.stringify({ error: message }, null, 2));
+    }
+    process.exitCode = 1;
+  };
+
+  /** Set once the run can change files: records what a cancelled run kept, for `undo`. */
+  let recordInterrupted: (() => boolean) | undefined;
+
+  // Ctrl+C / CI cancellation / closed terminal mid-install: put back the half-applied step so
+  // package.json and the lockfile agree, then exit with the conventional signal status. Completed
+  // upgrades stay, and are recorded so `undo` reverts them instead of an older run.
   const onSignal = (signal: NodeJS.Signals): void => {
     const undone = rollbackInFlightAttemptsSync();
+    removeCreatedBackupsSync();
+    let recorded = false;
+    try {
+      recorded = recordInterrupted?.() ?? false;
+    } catch {
+      // best-effort: never keep a cancelled run alive
+    }
     log.error(
-      undone > 0
+      (undone > 0
         ? `Interrupted (${signal}): rolled back the upgrade in progress; upgrades that already finished were kept. Re-run your package manager's install to resync node_modules.`
-        : `Interrupted (${signal}).`,
+        : `Interrupted (${signal}).`) + (recorded ? ' `dep-up-surgeon undo` reverts the ones it kept.' : ''),
     );
-    process.exit(signal === 'SIGINT' ? 130 : 143);
+    process.exit(128 + os.constants.signals[signal]);
   };
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
+  process.once('SIGHUP', onSignal);
 
   // Resolve --summary. Explicit flag wins; otherwise --ci auto-enables md.
   let summaryFormat: SummaryFormat | undefined;
   if (typeof opts.summary === 'string') {
     const v = opts.summary.toLowerCase();
     if (v !== 'md' && v !== 'html') {
-      log.error(`--summary: unknown format "${opts.summary}". Use "md" or "html".`);
-      process.exitCode = 1;
+      fail(`--summary: unknown format "${opts.summary}". Use "md" or "html".`);
       return;
     }
     summaryFormat = v;
@@ -597,11 +622,10 @@ Run \`dep-up-surgeon <command> --help\` for command-specific options.
     const loaded = await findLastRunReport(cwd);
     const last = loaded?.report;
     if (!loaded || !last) {
-      log.error(
+      fail(
         `--retry-failed: no previous run found at ${lastRunReportPath(cwd)}. ` +
           'Run dep-up-surgeon at least once first (and don’t pass --no-persist-report).',
       );
-      process.exitCode = 1;
       return;
     }
     const legacy = legacyLastRunWarning(loaded);
@@ -660,8 +684,7 @@ Run \`dep-up-surgeon <command> --help\` for command-specific options.
 
   const installModeRaw = String(opts.installMode ?? 'root').toLowerCase();
   if (installModeRaw !== 'root' && installModeRaw !== 'filtered') {
-    log.error(`--install-mode: unknown value "${opts.installMode}". Use "root" or "filtered".`);
-    process.exitCode = 1;
+    fail(`--install-mode: unknown value "${opts.installMode}". Use "root" or "filtered".`);
     return;
   }
   const installMode = installModeRaw as 'root' | 'filtered';
@@ -669,10 +692,9 @@ Run \`dep-up-surgeon <command> --help\` for command-specific options.
   const concurrencyRaw = String(opts.concurrency ?? '1');
   const concurrencyNum = Number.parseInt(concurrencyRaw, 10);
   if (!Number.isFinite(concurrencyNum) || concurrencyNum < 1 || concurrencyNum > 16) {
-    log.error(
+    fail(
       `--concurrency: expected an integer between 1 and 16, got "${opts.concurrency}".`,
     );
-    process.exitCode = 1;
     return;
   }
   const concurrency = concurrencyNum;
@@ -686,10 +708,9 @@ Run \`dep-up-surgeon <command> --help\` for command-specific options.
     gitModeRaw !== 'per-target' &&
     gitModeRaw !== 'all'
   ) {
-    log.error(
+    fail(
       `--git-commit-mode: unknown value "${opts.gitCommitMode}". Use "per-success", "per-target", or "all".`,
     );
-    process.exitCode = 1;
     return;
   }
   const gitCommitMode = gitModeRaw as GitCommitMode;
@@ -726,10 +747,9 @@ Run \`dep-up-surgeon <command> --help\` for command-specific options.
   if (opts.securityOnly) {
     const minSev = parseMinSeverity(opts.minSeverity ?? 'low');
     if (!minSev) {
-      log.error(
+      fail(
         `--min-severity: unknown value "${opts.minSeverity}". Use "low", "moderate", "high", or "critical".`,
       );
-      process.exitCode = 1;
       return;
     }
 
@@ -754,12 +774,7 @@ Run \`dep-up-surgeon <command> --help\` for command-specific options.
       // A failed audit must not look like a clean one: "no advisories, nothing to do" + exit 0
       // would let a CI security gate pass without anything having been checked.
       const message = `--security-only: ${auditManager} audit failed: ${auditResult.error}`;
-      if (jsonOutput) {
-        console.log(JSON.stringify({ error: message }, null, 2));
-      } else {
-        log.error(message);
-      }
-      process.exitCode = 1;
+      fail(message);
       return;
     }
     if (auditResult.error) {
@@ -813,8 +828,7 @@ Run \`dep-up-surgeon <command> --help\` for command-specific options.
       dryRun,
     );
     if (!setup.ok) {
-      log.error(setup.error);
-      process.exitCode = 1;
+      fail(setup.error);
       return;
     }
     gitFlow = setup.controller;
@@ -831,8 +845,7 @@ Run \`dep-up-surgeon <command> --help\` for command-specific options.
           );
         }
       } catch (e) {
-        log.error(e instanceof Error ? e.message : String(e));
-        process.exitCode = 1;
+        fail(e instanceof Error ? e.message : String(e));
         return;
       }
     }
@@ -860,6 +873,33 @@ Run \`dep-up-surgeon <command> --help\` for command-specific options.
   // Which tracked files were already changed, so only the run's own side effects get restored.
   const worktreeBefore = dryRun ? undefined : await captureWorktree(cwd);
   let report: FinalReport | null = null;
+  const overrideAttempts: OverrideAttemptRecord[] = [];
+  if (!dryRun && opts.persistReport !== false) {
+    recordInterrupted = () => {
+      const soFar = report ?? interruptedRunReport();
+      if (!soFar) return false;
+      if (!soFar.overrides && overrideAttempts.length > 0) {
+        soFar.overrides = { field: overrideAttempts[0]!.field, attempts: overrideAttempts };
+      }
+      const keptSomething =
+        soFar.upgraded.some((r) => r.success && !r.skipped) ||
+        overrideAttempts.some((a) => a.ok && !a.skipped);
+      if (!keptSomething) return false;
+      const structured = buildStructuredReport(soFar, {
+        parsedConflicts: soFar.parsedConflicts,
+        groups: soFar.groupPlan,
+      });
+      const written = writeLastRunReportSync(structured, {
+        cwd,
+        toolVersion: version,
+        dryRun,
+        lockfilesBefore,
+        interrupted: true,
+        ...(retryFrozen ? { retryFrozen } : {}),
+      });
+      return written !== undefined;
+    };
+  }
 
   try {
     report = await runUpgradeFlow({
@@ -1122,6 +1162,7 @@ Run \`dep-up-surgeon <command> --help\` for command-specific options.
             overwriteConflicts: Boolean(opts.overrideForce),
             json: quiet,
             manualOverrides,
+            attempts: overrideAttempts,
             // Every pin goes through install + validator + rollback, like an upgrade.
             runValidator: async () => {
               const v = await runPostRunValidator();

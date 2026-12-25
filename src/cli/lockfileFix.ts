@@ -41,6 +41,7 @@ import type { RegistryCache } from '../utils/concurrency.js';
 import { fetchLatestVersion } from '../utils/npm.js';
 import { tailLines } from '../utils/output.js';
 import { runWithConcurrency } from '../utils/concurrency.js';
+import { trackInFlight } from '../utils/inFlight.js';
 
 /**
  * Returns the lockfile basename for a manager, or `undefined` when the tree has no lockfile
@@ -161,8 +162,18 @@ export interface RunLockfileFixResult {
  * a structured report suitable for inclusion in `FinalReport.lockfileFix`.
  */
 export async function runLockfileFix(opts: RunLockfileFixOptions): Promise<RunLockfileFixResult> {
+  const lockfileBasename = await resolveLockfileBasename(opts.cwd, opts.manager);
+  const file = path.join(opts.cwd, lockfileBasename);
+  const content = await fs.readFile(file).catch(() => null);
+  // A cancelled run puts back the lockfile it was deduping.
+  return trackInFlight(content ? [{ file, content }] : [], () => dedupeLockfile(opts, lockfileBasename));
+}
+
+async function dedupeLockfile(
+  opts: RunLockfileFixOptions,
+  lockfileBasename: Awaited<ReturnType<typeof resolveLockfileBasename>>,
+): Promise<RunLockfileFixResult> {
   const { cwd, manager, yarnMajorVersion, json, dryRun } = opts;
-  const lockfileBasename = await resolveLockfileBasename(cwd, manager);
   const lockfilePath = path.join(cwd, lockfileBasename);
 
   // No lockfile → nothing to dedupe. Emit a `skipped` report so --json consumers see the
@@ -221,7 +232,7 @@ export async function runLockfileFix(opts: RunLockfileFixOptions): Promise<RunLo
     log.info(`Running \`${dedupe.bin} ${dedupe.args.join(' ')}\` to dedupe the lockfile …`);
   }
 
-  const r = await execa(dedupe.bin, dedupe.args, { cwd, reject: false, all: true });
+  const r = await execa(dedupe.bin, dedupe.args, { cwd, reject: false, all: true, stdin: 'ignore' });
   const output = [r.stdout, r.stderr].filter(Boolean).join('\n');
   const lastLines = tailLines(output, 20);
 

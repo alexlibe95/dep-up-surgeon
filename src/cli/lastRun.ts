@@ -47,6 +47,8 @@ export interface PersistedLastRun extends StructuredReport {
    * `--retry-failed`, so a chain of retries keeps everything an earlier run settled frozen.
    */
   retryFrozen?: string[];
+  /** The run was cancelled: the rows are what it had settled by then. */
+  interrupted?: true;
 }
 
 export interface PersistedLockfile {
@@ -72,6 +74,8 @@ export interface PersistOptions {
   lockfilesBefore?: LockfileCapture[];
   /** `--retry-failed` only: the keys it froze (`computeRetryFailedIgnores(...).added`). */
   retryFrozen?: Iterable<string>;
+  /** The run is being stopped by a signal. */
+  interrupted?: boolean;
 }
 
 /** Pre-run lockfile backup next to the report, relative to the workspace root. */
@@ -103,6 +107,20 @@ export async function persistLastRunReport(
   structured: StructuredReport,
   opts: PersistOptions,
 ): Promise<string | undefined> {
+  const file = writeLastRunReportSync(structured, opts);
+  if (file) {
+    // The root report would otherwise keep being the fallback once the cache is wiped (`npm ci`),
+    // letting `undo` replay a run far older than this one.
+    await removeLegacyRunState(opts.cwd);
+  }
+  return file;
+}
+
+/** The write behind {@link persistLastRunReport}; synchronous so a signal handler can use it. */
+export function writeLastRunReportSync(
+  structured: StructuredReport,
+  opts: PersistOptions,
+): string | undefined {
   // A pre-flight abort changed nothing. Writing it would overwrite the record of the last run that
   // did change package.json, leaving `undo` / `--retry-failed` unable to reach it.
   if (structured.preflightAborted) {
@@ -110,16 +128,16 @@ export async function persistLastRunReport(
   }
   const file = lastRunReportPath(opts.cwd);
   try {
-    await fs.ensureDir(path.dirname(file));
+    fs.ensureDirSync(path.dirname(file));
     // Keeps git away from the run state even where `node_modules` itself isn't ignored.
     const ignore = path.join(path.dirname(file), '.gitignore');
-    if (!(await fs.pathExists(ignore))) {
-      await fs.writeFile(ignore, '*\n', 'utf8');
+    if (!fs.existsSync(ignore)) {
+      fs.writeFileSync(ignore, '*\n', 'utf8');
     }
   } catch {
     return undefined;
   }
-  const lockfiles = await backUpChangedLockfiles(opts);
+  const lockfiles = backUpChangedLockfiles(opts);
   const retryFrozen = [...(opts.retryFrozen ?? [])];
   const payload: PersistedLastRun = {
     ...structured,
@@ -129,15 +147,13 @@ export async function persistLastRunReport(
     dryRun: opts.dryRun,
     ...(lockfiles.length > 0 ? { lockfiles } : {}),
     ...(retryFrozen.length > 0 ? { retryFrozen } : {}),
+    ...(opts.interrupted ? { interrupted: true as const } : {}),
   };
   try {
-    await fs.writeFile(file, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(file, JSON.stringify(payload, null, 2) + '\n', 'utf8');
   } catch {
     return undefined;
   }
-  // The root report would otherwise keep being the fallback once the cache is wiped (`npm ci`),
-  // letting `undo` replay a run far older than this one.
-  await removeLegacyRunState(opts.cwd);
   return file;
 }
 
@@ -173,18 +189,19 @@ async function maybeTrackedByGit(cwd: string, name: string): Promise<boolean> {
  * package.json can't undo those on its own: `^16.3.1` still allows the `16.3.5` the run
  * installed. A lockfile the run left alone gets no backup (and loses a stale one from an older run).
  */
-async function backUpChangedLockfiles(opts: PersistOptions): Promise<PersistedLockfile[]> {
+function backUpChangedLockfiles(opts: PersistOptions): PersistedLockfile[] {
   const lockfiles: PersistedLockfile[] = [];
   for (const before of opts.lockfilesBefore ?? []) {
     const backup = lockfileBackupName(before.file);
     const backupPath = path.join(opts.cwd, backup);
-    const after = await fs.readFile(path.join(opts.cwd, before.file)).catch(() => null);
+    let after: Buffer;
     try {
-      if (!after || after.equals(before.bytes)) {
-        await fs.remove(backupPath);
+      const lockfile = path.join(opts.cwd, before.file);
+      if (!fs.existsSync(lockfile) || (after = fs.readFileSync(lockfile)).equals(before.bytes)) {
+        fs.removeSync(backupPath);
         continue;
       }
-      await fs.writeFile(backupPath, before.bytes);
+      fs.writeFileSync(backupPath, before.bytes);
     } catch {
       continue;
     }

@@ -137,6 +137,32 @@ test('linked group: nothing breaking to hold back → the group fails as a whole
   assert.strictEqual(report.failed[0].name, '[group:lint]');
 });
 
+test('linked group: after a coordinated fallback, requestedLatest is still the registry latest', async () => {
+  const dir = await project({ name: 'app', dependencies: { a: '^1.0.0', b: '^1.0.0' } });
+  const cache = createRegistryCache();
+  for (const name of ['a', 'b']) {
+    cache.latest.set(name, Promise.resolve('3.0.0'));
+    cache.versions.set(name, Promise.resolve(['1.0.0', '2.0.0', '3.0.0']));
+  }
+  const rejects3 = {
+    command: `node -e "process.exit(require('./package.json').dependencies.a === '^3.0.0' ? 1 : 0)"`,
+    source: 'cli',
+  };
+  const report = await runUpgradeFlow(
+    flowOpts(dir, {
+      linkedGroupsConfig: [{ id: 'ab', packages: ['a', 'b'] }],
+      validate: rejects3,
+      installer: async () => OK_INSTALL,
+      registryCache: cache,
+    }),
+  );
+  assert.deepStrictEqual(
+    report.upgraded.map((r) => [r.name, r.to, r.requestedLatest]),
+    [['a', '^2.0.0', '3.0.0'], ['b', '^2.0.0', '3.0.0']],
+    JSON.stringify(report, null, 2),
+  );
+});
+
 test('peer-range resolver keeping installed versions: no reinstall, and the blocker is named', async () => {
   const fiber = { name: 'fiber', version: '9.7.0', peerDependencies: { react: '>=19 <19.3', 'react-dom': '>=19 <19.3' } };
   const dir = await project(

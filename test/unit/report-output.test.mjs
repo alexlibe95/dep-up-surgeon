@@ -64,6 +64,16 @@ test('--json --progress: progress lines go to stderr, stdout is only the report'
   assert.match(progress.stderr, /for undo \/ --retry-failed \/ CI/);
 });
 
+test('--json: a refused run still prints one JSON object with the error on stdout', () => {
+  const cli = path.join(root, 'dist/cli.js');
+  for (const flags of [['--concurrency', '99'], ['--install-mode', 'x'], ['--summary', 'pdf']]) {
+    const r = spawnSync(process.execPath, [cli, '--cwd', root, '--json', '--dry-run', ...flags], { encoding: 'utf8' });
+    assert.strictEqual(r.status, 1, r.stderr);
+    assert.match(JSON.parse(r.stdout).error, new RegExp(`^${flags[0]}: `));
+    assert.match(r.stderr, new RegExp(flags[0]));
+  }
+});
+
 test('setLogToStderr: log lines go to stderr and stdout stays valid JSON', () => {
   const logger = pathToFileURL(path.join(root, 'dist/utils/logger.js')).href;
   const script = [
